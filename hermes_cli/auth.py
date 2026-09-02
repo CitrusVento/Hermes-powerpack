@@ -535,6 +535,68 @@ def _load_global_auth_store() -> dict[str, Any]:
     return store
 
 
+def _select_auth_store_owner_ids(
+    existing_stat: Any,
+    parent_stat: Any,
+) -> Optional[Tuple[int, int]]:
+    """Choose the POSIX owner to preserve across a root-owned atomic write."""
+    if existing_stat is not None and getattr(existing_stat, "st_uid", 0) != 0:
+        return int(existing_stat.st_uid), int(existing_stat.st_gid)
+    if parent_stat is not None and getattr(parent_stat, "st_uid", 0) != 0:
+        return int(parent_stat.st_uid), int(parent_stat.st_gid)
+    if existing_stat is not None:
+        return int(existing_stat.st_uid), int(existing_stat.st_gid)
+    if parent_stat is not None:
+        return int(parent_stat.st_uid), int(parent_stat.st_gid)
+    return None
+
+
+def _auth_store_owner_ids_for_root_write(path: Path) -> Optional[Tuple[int, int]]:
+    """Return the owner a root write must preserve, or None off POSIX/root."""
+    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+
+    existing_stat = None
+    try:
+        # Do not follow an attacker-controlled final symlink when choosing the
+        # owner. atomic_json_write() resolves safe replacement semantics.
+        if not path.is_symlink():
+            existing_stat = path.stat()
+    except OSError:
+        pass
+
+    parent_stat = None
+    try:
+        parent_stat = path.parent.stat()
+    except OSError:
+        pass
+    return _select_auth_store_owner_ids(existing_stat, parent_stat)
+
+
+def _apply_auth_store_owner(path: Path, owner_ids: Optional[Tuple[int, int]]) -> None:
+    """Best-effort ownership preservation for a root-created auth-store file."""
+    if owner_ids is None or os.name != "posix" or not hasattr(os, "chown"):
+        return
+    try:
+        os.chown(path, owner_ids[0], owner_ids[1], follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        pass
+
+
+def _repair_auth_lock_owner_for_root(lock_path: Path) -> None:
+    """Create/repair a lock file without leaving it unreadable to its owner."""
+    owner_ids = _auth_store_owner_ids_for_root_write(lock_path)
+    if owner_ids is None:
+        return
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.touch(mode=0o600, exist_ok=True)
+        _apply_auth_store_owner(lock_path, owner_ids)
+        lock_path.chmod(0o600)
+    except OSError:
+        pass
+
+
 _auth_target_lock_holders: dict[str, threading.local] = {}
 _auth_target_lock_holders_guard = threading.Lock()
 
@@ -713,6 +775,7 @@ def _auth_store_lock(
     ``_nous_shared_store_lock`` SECOND (inner), else deadlock against a concurrent shared import."""
     auth_path = target_path if target_path is not None else _auth_file_path()
     lock_path = auth_path.with_suffix(".lock")
+    _repair_auth_lock_owner_for_root(lock_path)
     with _file_lock(
         lock_path, _auth_lock_holder_for(auth_path), timeout_seconds,
         f"Timed out waiting for auth store lock ({lock_path})"):
@@ -784,9 +847,11 @@ def _save_auth_store(auth_store: dict[str, Any], target_path: Optional[Path] = N
     """Atomically persist *auth_store* (0o600, parent tightened to 0o700) to the active store, or to
     an explicit *target_path* (e.g. the global-root write-through for rotating xAI OAuth grants)."""
     auth_file = target_path if target_path is not None else _auth_file_path()
+    owner_ids = _auth_store_owner_ids_for_root_write(auth_file)
     auth_store["version"] = AUTH_STORE_VERSION
     auth_store["updated_at"] = datetime.now(UTC).isoformat()
     _save_private_json(auth_file, auth_store, fsync_dir=True)
+    _apply_auth_store_owner(auth_file, owner_ids)
     if target_path is not None:
         # A write-through to the global root must not be masked by the mtime memo: on coarse-mtime
         # filesystems a read-after-write in the same tick would keep serving the pre-write store.
