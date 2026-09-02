@@ -588,13 +588,22 @@ def _repair_auth_lock_owner_for_root(lock_path: Path) -> None:
     owner_ids = _auth_store_owner_ids_for_root_write(lock_path)
     if owner_ids is None:
         return
+    fd = None
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.touch(mode=0o600, exist_ok=True)
-        _apply_auth_store_owner(lock_path, owner_ids)
-        lock_path.chmod(0o600)
+        flags = os.O_RDWR | os.O_CREAT
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        os.fchown(fd, owner_ids[0], owner_ids[1])
+        os.fchmod(fd, 0o600)
     except OSError:
-        pass
+        # A symlink or other unsafe/unusable lock path must fail closed. The
+        # caller cannot safely serialize auth-store writes through it.
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 _auth_target_lock_holders: dict[str, threading.local] = {}
@@ -724,16 +733,23 @@ def _file_lock(
     with ExitStack() as stack:
         lock_file = None
         if fcntl is not None or msvcrt is not None:
-            # msvcrt.locking needs a non-empty file with the pointer at 0. This convenience write can
-            # race another holder's byte-range lock and raise PermissionError (reproduced with 20
-            # concurrent processes on Windows); losing the race just means the file already has
-            # content, so swallow it.
-            if msvcrt and (not lock_path.exists() or lock_path.stat().st_size == 0):
-                try:
-                    lock_path.write_text(" ", encoding="utf-8")
-                except (OSError, PermissionError):
-                    pass
-            lock_file = stack.enter_context(lock_path.open("r+" if msvcrt else "a+", encoding="utf-8"))
+            if fcntl:
+                flags = os.O_RDWR | os.O_CREAT | os.O_APPEND
+                flags |= getattr(os, "O_CLOEXEC", 0)
+                flags |= getattr(os, "O_NOFOLLOW", 0)
+                lock_fd = os.open(lock_path, flags, 0o600)
+                lock_file = stack.enter_context(os.fdopen(lock_fd, "a+", encoding="utf-8"))
+            else:
+                # msvcrt.locking needs a non-empty file with the pointer at 0. This convenience write
+                # can race another holder's byte-range lock and raise PermissionError (reproduced with
+                # 20 concurrent processes on Windows); losing the race just means the file already has
+                # content, so swallow it.
+                if not lock_path.exists() or lock_path.stat().st_size == 0:
+                    try:
+                        lock_path.write_text(" ", encoding="utf-8")
+                    except (OSError, PermissionError):
+                        pass
+                lock_file = stack.enter_context(lock_path.open("r+", encoding="utf-8"))
             deadline = time.monotonic() + max(1.0, timeout_seconds)
             while True:
                 try:
