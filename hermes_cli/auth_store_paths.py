@@ -55,9 +55,17 @@ def open_lock_file(lock_path: Path, mode: str) -> IO[str]:
     """Open (creating when absent) *lock_path* in *mode* for locking. An existing lock this account cannot
     write (made by another account sharing the store, which ``store_lock_path`` still selects) is opened
     read-only: the kernel lock needs no write access, only the best-effort pid stamp does."""
+    # Protect the lock inode, not the auth.json alias that selected its directory.
+    def lock_opener(path: str, flags: int) -> int:
+        return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
     try:
+        if os.name == "posix":
+            return open(lock_path, mode, encoding="utf-8", opener=lock_opener)
         return lock_path.open(mode, encoding="utf-8")
     except PermissionError:
         if not lock_path.exists():
             raise
+        if os.name == "posix":
+            return open(lock_path, "r", encoding="utf-8-sig", opener=lock_opener)
         return lock_path.open("r", encoding="utf-8-sig")
