@@ -29,7 +29,12 @@ import pytest
 
 import gateway.session_context as sc
 from gateway.session_context import _VAR_MAP, clear_session_vars, set_session_vars
-from tools.environments.local import _make_run_env, _sanitize_subprocess_env, hermes_subprocess_env
+from tools.environments.local import (
+    LocalEnvironment,
+    _make_run_env,
+    _sanitize_subprocess_env,
+    hermes_subprocess_env,
+)
 
 # The full set of session vars the bridge owns.
 SESSION_VARS = list(_VAR_MAP.keys())
@@ -146,6 +151,52 @@ def test_unengaged_process_preserves_os_environ_fallback(monkeypatch):
 
     assert env.get("HERMES_SESSION_KEY") == "cli-session-key"
     assert env.get("HERMES_SESSION_ID") == "cli-session-id"
+
+
+def test_reused_shell_snapshot_does_not_override_new_session_identity(tmp_path):
+    """A shell snapshot created by session A must not impersonate A in session B.
+
+    The subprocess env bridge already supplied the correct ContextVar values,
+    but the reusable snapshot was sourced *inside* bash afterwards and used to
+    overwrite them with whichever session last completed a terminal command.
+    """
+    tokens_a = set_session_vars(
+        platform="telegram",
+        chat_id="dm-a",
+        user_id="user-a",
+        session_key="agent:lexa:telegram:dm:dm-a",
+    )
+    env = None
+    try:
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=15)
+        first = env.execute(
+            "printf '%s|%s' \"$HERMES_SESSION_CHAT_ID\" \"$HERMES_SESSION_USER_ID\""
+        )
+    finally:
+        clear_session_vars(tokens_a)
+
+    tokens_b = set_session_vars(
+        platform="telegram",
+        chat_id="group-b",
+        user_id="user-b",
+        session_key="agent:lexa:telegram:group:group-b:user-b",
+    )
+    try:
+        second = env.execute(
+            "printf '%s|%s' \"$HERMES_SESSION_CHAT_ID\" \"$HERMES_SESSION_USER_ID\""
+        )
+        snapshot = open(env._snapshot_path, encoding="utf-8").read()
+    finally:
+        clear_session_vars(tokens_b)
+        if env is not None:
+            env.cleanup()
+
+    assert first["returncode"] == 0
+    assert "dm-a|user-a" in first.get("output", "")
+    assert second["returncode"] == 0
+    assert "group-b|user-b" in second.get("output", "")
+    assert "HERMES_SESSION_CHAT_ID" not in snapshot
+    assert "HERMES_SESSION_USER_ID" not in snapshot
 
 
 def test_engaged_explicit_empty_contextvar_clears(monkeypatch):
